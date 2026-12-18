@@ -100,6 +100,87 @@ function emptyFeatureCollection() {
   };
 }
 
+type DarkPaintProp = Parameters<maplibregl.Map['setPaintProperty']>[1];
+type DarkPaintValue = Parameters<maplibregl.Map['setPaintProperty']>[2];
+
+// Restyles OpenFreeMap's near-black OLED dark style into a softer, readable slate-navy night map.
+const DARK_LAYER_OVERRIDES: ReadonlyArray<readonly [string, DarkPaintProp, DarkPaintValue]> = [
+  ['background', 'background-color', '#242f3e'],
+  ['landuse_residential', 'fill-color', '#293647'],
+  ['landuse_residential', 'fill-opacity', 0.65],
+  ['landcover_wood', 'fill-color', '#1f3530'],
+  ['landuse_park', 'fill-color', '#233c36'],
+  ['landcover_ice_shelf', 'fill-color', '#304054'],
+  ['landcover_glacier', 'fill-color', '#334459'],
+  ['water', 'fill-color', '#17263c'],
+  ['waterway', 'line-color', '#17263c'],
+  ['building', 'fill-color', '#2e3c4e'],
+  ['building', 'fill-outline-color', '#3c4d63'],
+  ['aeroway-area', 'fill-color', '#202b38'],
+  ['aeroway-runway-casing', 'line-color', '#42556d'],
+  ['aeroway-runway', 'line-color', '#556a85'],
+  ['aeroway-taxiway', 'line-color', '#3c4e64'],
+  ['road_area_pier', 'fill-color', '#2d3b4d'],
+  ['road_pier', 'line-color', '#2d3b4d'],
+  ['highway_path', 'line-color', '#394a60'],
+  ['highway_minor', 'line-color', '#384960'],
+  ['highway_minor', 'line-opacity', 0.95],
+  ['highway_major_casing', 'line-color', '#253244'],
+  ['highway_major_inner', 'line-color', '#4e627d'],
+  ['highway_major_subtle', 'line-color', '#455770'],
+  ['highway_motorway_casing', 'line-color', '#3d352a'],
+  ['highway_motorway_inner', 'line-color', '#8c7a5b'],
+  ['highway_motorway_subtle', 'line-color', '#76674d'],
+  ['road_oneway', 'icon-opacity', 0.55],
+  ['road_oneway_opposite', 'icon-opacity', 0.55],
+  ['railway', 'line-color', '#41536a'],
+  ['railway_dashline', 'line-color', '#242f3e'],
+  ['railway_minor', 'line-color', '#41536a'],
+  ['railway_minor_dashline', 'line-color', '#242f3e'],
+  ['railway_transit', 'line-color', '#41536a'],
+  ['railway_transit_dashline', 'line-color', '#242f3e'],
+  ['boundary_state', 'line-color', '#556882'],
+  ['boundary_country_z0-4', 'line-color', '#6b809c'],
+  ['boundary_country_z5-', 'line-color', '#6b809c'],
+  ['water_name', 'text-color', '#7ea6d6'],
+  ['water_name', 'text-halo-color', '#17263c'],
+  ['water_name', 'text-halo-width', 1.2],
+  ['highway_name_other', 'text-color', '#c7d2e0'],
+  ['highway_name_other', 'text-halo-color', '#1d2735'],
+  ['highway_name_other', 'text-halo-width', 1.2],
+  ['highway_name_motorway', 'text-color', '#f3e7d0'],
+  ['highway_name_motorway', 'text-halo-color', '#2b251d'],
+  ['highway_name_motorway', 'text-halo-width', 1.2],
+  ['place_other', 'text-color', '#a9bad0'],
+  ['place_other', 'text-halo-color', '#1c2633'],
+  ['place_suburb', 'text-color', '#a9bad0'],
+  ['place_suburb', 'text-halo-color', '#1c2633'],
+  ['place_village', 'text-color', '#a9bad0'],
+  ['place_village', 'text-halo-color', '#1c2633'],
+  ['place_town', 'text-color', '#d0dae6'],
+  ['place_town', 'text-halo-color', '#1a2330'],
+  ['place_city', 'text-color', '#dce4ee'],
+  ['place_city', 'text-halo-color', '#1a2330'],
+  ['place_city_large', 'text-color', '#e6ecf4'],
+  ['place_city_large', 'text-halo-color', '#1a2330'],
+  ['place_state', 'text-color', '#bccad9'],
+  ['place_state', 'text-halo-color', '#1a2330'],
+  ['place_country_other', 'text-color', '#bccad9'],
+  ['place_country_other', 'text-halo-color', '#1a2330'],
+  ['place_country_minor', 'text-color', '#c7d3e2'],
+  ['place_country_minor', 'text-halo-color', '#1a2330'],
+  ['place_country_major', 'text-color', '#d8e1ec'],
+  ['place_country_major', 'text-halo-color', '#1a2330'],
+];
+
+function applyDarkMapPalette(map: maplibregl.Map): void {
+  for (const [layerId, property, value] of DARK_LAYER_OVERRIDES) {
+    if (map.getLayer(layerId)) {
+      map.setPaintProperty(layerId, property, value);
+    }
+  }
+}
+
 function updateUserDotElement(root: HTMLDivElement, tracking: boolean): void {
   root.className = 'relative z-40 flex h-4 w-4 items-center justify-center pointer-events-none';
   root.setAttribute('aria-label', tracking ? 'Tu ubicación actual' : 'Centro de búsqueda');
@@ -313,9 +394,9 @@ export function FuelMap({
     if (existingRadius) {
       existingRadius.setData(radiusData);
       map.setPaintProperty(RADIUS_FILL_ID, 'fill-color', dark ? '#10b981' : '#047857');
-      map.setPaintProperty(RADIUS_FILL_ID, 'fill-opacity', dark ? 0.1 : 0.05);
-      map.setPaintProperty(RADIUS_LINE_ID, 'line-color', dark ? '#10b981' : '#047857');
-      map.setPaintProperty(RADIUS_LINE_ID, 'line-opacity', dark ? 0.45 : 0.3);
+      map.setPaintProperty(RADIUS_FILL_ID, 'fill-opacity', dark ? 0.12 : 0.05);
+      map.setPaintProperty(RADIUS_LINE_ID, 'line-color', dark ? '#34d399' : '#047857');
+      map.setPaintProperty(RADIUS_LINE_ID, 'line-opacity', dark ? 0.55 : 0.3);
     } else {
       map.addSource(RADIUS_SOURCE_ID, { type: 'geojson', data: radiusData });
       map.addLayer({
@@ -324,7 +405,7 @@ export function FuelMap({
         source: RADIUS_SOURCE_ID,
         paint: {
           'fill-color': dark ? '#10b981' : '#047857',
-          'fill-opacity': dark ? 0.1 : 0.05,
+          'fill-opacity': dark ? 0.12 : 0.05,
         },
       });
       map.addLayer({
@@ -332,8 +413,8 @@ export function FuelMap({
         type: 'line',
         source: RADIUS_SOURCE_ID,
         paint: {
-          'line-color': dark ? '#10b981' : '#047857',
-          'line-opacity': dark ? 0.45 : 0.3,
+          'line-color': dark ? '#34d399' : '#047857',
+          'line-opacity': dark ? 0.55 : 0.3,
           'line-width': 1.5,
         },
       });
@@ -401,6 +482,9 @@ export function FuelMap({
 
     const handleStyleLoad = () => {
       styleReadyRef.current = true;
+      if (isDarkRef.current) {
+        applyDarkMapPalette(map);
+      }
       syncVectorOverlays();
     };
 
@@ -824,7 +908,7 @@ export function FuelMap({
   const hasSelected = selectedStationId !== null;
 
   return (
-    <div className="relative h-full w-full bg-[#f8f4f0] dark:bg-[#0c0c0c]">
+    <div className="relative h-full w-full bg-[#f8f4f0] dark:bg-[#242f3e]">
       <div ref={containerRef} className="isolate z-0 h-full w-full" />
 
       {mapError && (

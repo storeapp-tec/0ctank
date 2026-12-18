@@ -59,12 +59,12 @@
 }
 
 .dark .maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib {
-  background: rgba(12, 12, 12, 0.85);
-  color: #94a3b8;
+  background: rgba(26, 36, 49, 0.88);
+  color: #cbd5e1;
 }
 
 .dark .maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib a {
-  color: #cbd5e1;
+  color: #e2e8f0;
 }
 
 @media (prefers-reduced-motion: reduce) {
