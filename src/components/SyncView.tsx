@@ -182,25 +182,34 @@ export function SyncView({
       </div>
 
       <p className="mt-4 text-[11px] leading-snug text-slate-400 dark:text-slate-500">
-        Tu ubicación GPS no se guarda en el servidor. El mapa usa Google Maps sujeto a sus{' '}
+        Tu ubicación GPS no se guarda en el servidor. Mapas de{' '}
         <a
-          href="https://maps.google.com/help/terms_maps/?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
+          href="https://www.openstreetmap.org/copyright"
           target="_blank"
           rel="noopener noreferrer"
           className="underline hover:text-slate-600 dark:hover:text-slate-300"
         >
-          Términos de servicio
+          OpenStreetMap
         </a>{' '}
         y{' '}
         <a
-          href="https://policies.google.com/privacy?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
+          href="https://openfreemap.org"
           target="_blank"
           rel="noopener noreferrer"
           className="underline hover:text-slate-600 dark:hover:text-slate-300"
         >
-          Política de privacidad
+          OpenFreeMap
+        </a>{' '}
+        (
+        <a
+          href="https://www.openmaptiles.org/"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline hover:text-slate-600 dark:hover:text-slate-300"
+        >
+          OpenMapTiles
         </a>
-        .
+        ); rutas estimadas con OSRM (sin tráfico en vivo).
       </p>
     </main>
   );

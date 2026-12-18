@@ -38,6 +38,35 @@
   color-scheme: dark;
 }
 
+.maplibregl-map {
+  font-family: var(--font-sans);
+  width: 100%;
+  height: 100%;
+}
+
+.maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib {
+  font-size: 10px;
+  line-height: 1.3;
+  background: rgba(255, 255, 255, 0.85);
+  color: #475569;
+  padding: 1px 6px;
+  margin: 0;
+  border-top-left-radius: 6px;
+}
+
+.maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib a {
+  color: #334155;
+}
+
+.dark .maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib {
+  background: rgba(12, 12, 12, 0.85);
+  color: #94a3b8;
+}
+
+.dark .maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib a {
+  color: #cbd5e1;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

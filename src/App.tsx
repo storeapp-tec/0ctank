@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { APIProvider } from '@vis.gl/react-google-maps';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Database, Download, Fuel, Map as MapIcon, Menu, Moon, Sun, X } from 'lucide-react';
 import { FilterModal } from './components/FilterModal.tsx';
 import { FuelMap } from './components/FuelMap.tsx';
@@ -21,14 +20,21 @@ import type {
   UserPoint,
 } from './types/fuel.ts';
 
-const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY ?? '').trim();
 const PREFS_KEY = '0ctank_prefs_v1';
 const THEME_KEY = '0ctank_theme_v1';
+const LAST_LOC_KEY = '0ctank_last_loc_v1';
+const LAST_LOC_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface SavedPrefs {
   fuel?: FuelKey;
   radiusKm?: number;
   sortMode?: SortMode;
+}
+
+interface SavedLocation {
+  lat: number;
+  lng: number;
+  timestamp: number;
 }
 
 function loadPrefs(): SavedPrefs {
@@ -38,6 +44,37 @@ function loadPrefs(): SavedPrefs {
     return JSON.parse(raw) as SavedPrefs;
   } catch {
     return {};
+  }
+}
+
+function loadLastLocation(): { lat: number; lng: number } | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_LOC_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedLocation>;
+    if (
+      typeof parsed.lat === 'number' &&
+      typeof parsed.lng === 'number' &&
+      typeof parsed.timestamp === 'number' &&
+      Number.isFinite(parsed.lat) &&
+      Number.isFinite(parsed.lng) &&
+      Date.now() - parsed.timestamp < LAST_LOC_MAX_AGE_MS &&
+      isInsideMexico(parsed.lat, parsed.lng)
+    ) {
+      return { lat: parsed.lat, lng: parsed.lng };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastLocation(lat: number, lng: number): void {
+  try {
+    const payload: SavedLocation = { lat, lng, timestamp: Date.now() };
+    window.localStorage.setItem(LAST_LOC_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage write errors.
   }
 }
 
@@ -81,10 +118,13 @@ export default function App() {
     initialPrefs.sortMode === 'distance' ? 'distance' : 'price',
   );
 
-  const [userPoint, setUserPoint] = useState<UserPoint>({
-    lat: MEXICO_CONFIG.defaultCenter.lat,
-    lng: MEXICO_CONFIG.defaultCenter.lng,
-    source: 'default',
+  const [userPoint, setUserPoint] = useState<UserPoint>(() => {
+    const saved = loadLastLocation();
+    return {
+      lat: saved?.lat ?? MEXICO_CONFIG.defaultCenter.lat,
+      lng: saved?.lng ?? MEXICO_CONFIG.defaultCenter.lng,
+      source: 'default',
+    };
   });
   const [searchBounds, setSearchBounds] = useState<MapBounds | null>(null);
   const [cameraVersion, setCameraVersion] = useState(1);
@@ -113,7 +153,6 @@ export default function App() {
   const [cacheActionError, setCacheActionError] = useState<string | null>(null);
 
   const [outsideNotice, setOutsideNotice] = useState<string | null>(null);
-  const [quotaExceeded, setQuotaExceeded] = useState(false);
 
   const toggleDark = useCallback(() => {
     setIsDark((prev) => {
@@ -126,13 +165,6 @@ export default function App() {
       }
       return next;
     });
-  }, []);
-
-  // Listen for Tier 1 / Tier 2 Google Maps quota exhaustion events.
-  useEffect(() => {
-    const handleQuota = () => setQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', handleQuota);
-    return () => window.removeEventListener('gmp-quota-exceeded', handleQuota);
   }, []);
 
   // Close drawer with Escape.
@@ -154,21 +186,66 @@ export default function App() {
     }
   }, [selectedFuel, radiusKm, sortMode]);
 
+  const isAreaModeRef = useRef<boolean>(false);
+  const hasRouteRef = useRef<boolean>(false);
+  const hasCenteredOnGpsRef = useRef<boolean>(false);
+  const pendingRecenterRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    isAreaModeRef.current = searchBounds !== null;
+    hasRouteRef.current = routeTarget !== null;
+  }, [searchBounds, routeTarget]);
+
   const handleGpsFix = useCallback((fix: GpsFix) => {
-    if (isInsideMexico(fix.lat, fix.lng)) {
-      setOutsideNotice(null);
+    if (!isInsideMexico(fix.lat, fix.lng)) {
+      pendingRecenterRef.current = false;
+      setOutsideNotice('Tu ubicación está fuera de México.');
+      return;
+    }
+
+    saveLastLocation(fix.lat, fix.lng);
+    setOutsideNotice(null);
+
+    if (pendingRecenterRef.current) {
+      pendingRecenterRef.current = false;
+      hasCenteredOnGpsRef.current = true;
       setSearchBounds(null);
       setUserPoint({ lat: fix.lat, lng: fix.lng, source: 'gps' });
+      setRecenterVersion((v) => v + 1);
+      return;
+    }
+
+    if (!hasCenteredOnGpsRef.current && !isAreaModeRef.current && !hasRouteRef.current) {
+      hasCenteredOnGpsRef.current = true;
+      setUserPoint({ lat: fix.lat, lng: fix.lng, source: 'gps' });
       setCameraVersion((v) => v + 1);
-    } else {
-      setOutsideNotice('Tu ubicación está fuera de México.');
+      return;
+    }
+
+    // Keep radius search synced as the user moves, without yanking the map while browsing.
+    if (!isAreaModeRef.current && !hasRouteRef.current) {
+      setUserPoint({ lat: fix.lat, lng: fix.lng, source: 'gps' });
     }
   }, []);
 
   const gps = useLiveLocation(handleGpsFix);
+  const { startTracking } = gps;
 
-  const latKey = userPoint.lat.toFixed(5);
-  const lngKey = userPoint.lng.toFixed(5);
+  // Request GPS once on mount (startTracking has stable identity) so the app opens near the user.
+  useEffect(() => {
+    startTracking({ silent: true });
+  }, [startTracking]);
+
+  const liveLocation = useMemo(() => {
+    if (!gps.lastFix) return null;
+    if (!isInsideMexico(gps.lastFix.lat, gps.lastFix.lng)) return null;
+    return { lat: gps.lastFix.lat, lng: gps.lastFix.lng };
+  }, [gps.lastFix]);
+
+  // Measure distances from real GPS location when browsing a custom area.
+  const queryOrigin = searchBounds && liveLocation ? liveLocation : userPoint;
+  const latKey = queryOrigin.lat.toFixed(5);
+  const lngKey = queryOrigin.lng.toFixed(5);
 
   const boundsKey = searchBounds
     ? `${searchBounds.north.toFixed(5)},${searchBounds.south.toFixed(5)},${searchBounds.east.toFixed(5)},${searchBounds.west.toFixed(5)}`
@@ -285,6 +362,7 @@ export default function App() {
 
   const handleSearchArea = useCallback(
     (area: { lat: number; lng: number; bounds: MapBounds }) => {
+      pendingRecenterRef.current = false;
       gps.stopTracking();
       setOutsideNotice(null);
       setSelectedStation(null);
@@ -311,9 +389,17 @@ export default function App() {
     }));
   }, []);
 
-  const handleToggleRoute = useCallback((station: StationResult) => {
-    setRouteTarget((prev) => (prev?.id === station.id ? null : station));
-  }, []);
+  const handleToggleRoute = useCallback(
+    (station: StationResult) => {
+      const next = routeTarget?.id === station.id ? null : station;
+      hasRouteRef.current = next !== null;
+      setRouteTarget(next);
+      if (next && !liveLocation && gps.status !== 'locating') {
+        gps.startTracking({ silent: true });
+      }
+    },
+    [gps, liveLocation, routeTarget],
+  );
 
   const handleRouteState = useCallback((state: { loading: boolean; error: string | null }) => {
     setRouteLoading(state.loading);
@@ -324,6 +410,8 @@ export default function App() {
     const fix = gps.lastFix;
     const recenterOnFix = (target: GpsFix) => {
       if (isInsideMexico(target.lat, target.lng)) {
+        pendingRecenterRef.current = false;
+        hasCenteredOnGpsRef.current = true;
         setOutsideNotice(null);
         setSearchBounds(null);
         setUserPoint({ lat: target.lat, lng: target.lng, source: 'gps' });
@@ -333,7 +421,7 @@ export default function App() {
       }
     };
 
-    if (gps.status === 'tracking' && fix) {
+    if (fix && gps.status === 'tracking') {
       recenterOnFix(fix);
       return;
     }
@@ -341,11 +429,11 @@ export default function App() {
     const hasFreshFix = fix !== null && Date.now() - fix.timestamp < 120_000;
     if (hasFreshFix) {
       recenterOnFix(fix);
+    } else {
+      pendingRecenterRef.current = true;
     }
 
-    if (gps.status !== 'locating') {
-      gps.startTracking();
-    }
+    gps.startTracking({ silent: false });
   }, [gps]);
 
   const fuelLabel = FUEL_OPTIONS.find((f) => f.key === selectedFuel)?.label ?? 'Regular';
@@ -361,27 +449,8 @@ export default function App() {
     stationsError ||
     stationsData?.warning ||
     null;
-  const hasMapsKey = MAPS_API_KEY.length > 0;
-
-  const content = (
+  return (
     <div className="flex h-dvh flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {quotaExceeded && (
-        <div className="sticky top-0 z-50 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-center text-xs text-amber-900 shadow-sm dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100 md:text-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-semibold text-amber-950 underline hover:text-amber-800 dark:text-amber-50 dark:hover:text-amber-200"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-
       {/* Slim top bar: brand only on the left, compact 3-line menu on the right */}
       <header className="z-30 flex h-13 shrink-0 items-center justify-between border-b border-slate-200 bg-white pl-3.5 pr-2 dark:border-slate-800 dark:bg-slate-900 sm:px-4">
         <a
@@ -408,43 +477,38 @@ export default function App() {
 
       {/* Main full-bleed viewport (no bottom bar) */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        {/* Map stays mounted to conserve Google Maps JS load quota */}
+        {/* Map stays mounted to preserve pan/zoom state when visiting Datos */}
         <div className={`relative h-full w-full ${view === 'map' ? 'block' : 'hidden'}`}>
-          {hasMapsKey ? (
-            <FuelMap
-              isDark={isDark}
-              userPoint={userPoint}
-              radiusKm={radiusKm}
-              isAreaMode={searchBounds !== null}
-              fuelLabel={fuelLabel}
-              stations={stationsData?.stations ?? []}
-              totalInArea={stationsData?.totalInRadius ?? 0}
-              topStationId={topStation?.id ?? null}
-              selectedStationId={selectedStation?.id ?? null}
-              gpsStatus={gps.status}
-              cameraVersion={cameraVersion}
-              recenterVersion={recenterVersion}
-              focusTarget={focusTarget}
-              routeTarget={routeTarget}
-              routeSummary={routeSummary}
-              routeLoading={routeLoading}
-              routeError={routeError}
-              onSelectStation={(st) => {
-                setSelectedStation(st);
-                if (routeTarget && routeTarget.id !== st.id) setRouteTarget(null);
-              }}
-              onSearchArea={handleSearchArea}
-              onOpenFilters={() => setFiltersOpen(true)}
-              onToggleGps={handleLocate}
-              onClearRoute={() => setRouteTarget(null)}
-              onRouteSummary={setRouteSummary}
-              onRouteState={handleRouteState}
-            />
-          ) : (
-            <div className="flex h-full items-center justify-center bg-slate-100 p-6 text-center text-sm text-slate-600 dark:bg-slate-950 dark:text-slate-400">
-              Configura la clave de Google Maps para ver el mapa.
-            </div>
-          )}
+          <FuelMap
+            isDark={isDark}
+            userPoint={userPoint}
+            liveLocation={liveLocation}
+            radiusKm={radiusKm}
+            isAreaMode={searchBounds !== null}
+            fuelLabel={fuelLabel}
+            stations={stationsData?.stations ?? []}
+            totalInArea={stationsData?.totalInRadius ?? 0}
+            topStationId={topStation?.id ?? null}
+            selectedStationId={selectedStation?.id ?? null}
+            gpsStatus={gps.status}
+            cameraVersion={cameraVersion}
+            recenterVersion={recenterVersion}
+            focusTarget={focusTarget}
+            routeTarget={routeTarget}
+            routeSummary={routeSummary}
+            routeLoading={routeLoading}
+            routeError={routeError}
+            onSelectStation={(st) => {
+              setSelectedStation(st);
+              if (routeTarget && routeTarget.id !== st.id) setRouteTarget(null);
+            }}
+            onSearchArea={handleSearchArea}
+            onOpenFilters={() => setFiltersOpen(true)}
+            onToggleGps={handleLocate}
+            onClearRoute={() => setRouteTarget(null)}
+            onRouteSummary={setRouteSummary}
+            onRouteState={handleRouteState}
+          />
 
           {/* Subtle floating notice (GPS/network warning) */}
           {notice && !routeTarget && (
@@ -684,18 +748,5 @@ export default function App() {
         onClose={() => setFiltersOpen(false)}
       />
     </div>
-  );
-
-  if (!hasMapsKey) return content;
-
-  return (
-    <APIProvider
-      apiKey={MAPS_API_KEY}
-      libraries={['marker', 'routes']}
-      language="es"
-      region={MEXICO_CONFIG.regionCode}
-    >
-      {content}
-    </APIProvider>
   );
 }

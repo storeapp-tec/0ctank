@@ -1,20 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AdvancedMarker,
-  AdvancedMarkerAnchorPoint,
-  Map as GoogleMap,
-  useMap,
-  useMapsLibrary,
-} from '@vis.gl/react-google-maps';
-import type { MapEvent } from '@vis.gl/react-google-maps';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import * as maplibregl from 'maplibre-gl';
+import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import { Loader2, LocateFixed, Search, SlidersHorizontal, X } from 'lucide-react';
-import { formatDistance, formatPrice, isQuotaError } from '../data/countries.ts';
+import { formatDistance, formatPrice } from '../data/countries.ts';
 import type { GpsStatus } from '../hooks/useLiveLocation.ts';
 import type { MapBounds, RouteSummary, StationResult, UserPoint } from '../types/fuel.ts';
+
+maplibregl.setWorkerUrl(workerUrl);
 
 interface FuelMapProps {
   isDark: boolean;
   userPoint: UserPoint;
+  liveLocation: { lat: number; lng: number } | null;
   radiusKm: number;
   isAreaMode: boolean;
   fuelLabel: string;
@@ -39,11 +36,22 @@ interface FuelMapProps {
   onRouteState: (state: { loading: boolean; error: string | null }) => void;
 }
 
+const LIGHT_STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
+const DARK_STYLE_URL = 'https://tiles.openfreemap.org/styles/dark';
+
+const RADIUS_SOURCE_ID = '0ctank-radius-source';
+const RADIUS_FILL_ID = '0ctank-radius-fill';
+const RADIUS_LINE_ID = '0ctank-radius-line';
+const ROUTE_SOURCE_ID = '0ctank-route-source';
+const ROUTE_LINE_ID = '0ctank-route-line';
+
+const RECENTER_ZOOM = 15.2;
+
 function zoomForRadius(radiusKm: number): number {
-  if (radiusKm <= 2) return 14;
-  if (radiusKm <= 5) return 13;
-  if (radiusKm <= 10) return 12;
-  return 11;
+  if (radiusKm <= 2) return 13.5;
+  if (radiusKm <= 5) return 12.2;
+  if (radiusKm <= 10) return 11.2;
+  return 10.2;
 }
 
 function approxDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -53,283 +61,143 @@ function approxDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number
   return Math.hypot(dLat, dLng);
 }
 
-function RadiusCircle({
-  lat,
-  lng,
-  radiusKm,
-  isDark,
-}: {
-  lat: number;
-  lng: number;
-  radiusKm: number;
-  isDark: boolean;
-}) {
-  const map = useMap();
-  const circleRef = useRef<google.maps.Circle | null>(null);
+function createCircleFeature(lng: number, lat: number, radiusKm: number, steps = 72) {
+  const coords: Array<[number, number]> = [];
+  const earthRadiusKm = 6371;
+  const latRad = (lat * Math.PI) / 180;
+  const lngRad = (lng * Math.PI) / 180;
+  const angDist = radiusKm / earthRadiusKm;
 
-  useEffect(() => {
-    if (!map) return;
-    if (!circleRef.current) {
-      circleRef.current = new google.maps.Circle({
-        map,
-        clickable: false,
-        strokeWeight: 1.5,
-      });
-    }
-    circleRef.current.setOptions({
-      fillColor: isDark ? '#10b981' : '#047857',
-      fillOpacity: isDark ? 0.08 : 0.04,
-      strokeColor: isDark ? '#10b981' : '#047857',
-      strokeOpacity: isDark ? 0.4 : 0.28,
-      center: { lat, lng },
-      radius: radiusKm * 1000,
-      map,
-    });
-  }, [map, lat, lng, radiusKm, isDark]);
+  for (let i = 0; i <= steps; i++) {
+    const bearing = (i * 2 * Math.PI) / steps;
+    const pLat = Math.asin(
+      Math.sin(latRad) * Math.cos(angDist) +
+        Math.cos(latRad) * Math.sin(angDist) * Math.cos(bearing),
+    );
+    const pLng =
+      lngRad +
+      Math.atan2(
+        Math.sin(bearing) * Math.sin(angDist) * Math.cos(latRad),
+        Math.cos(angDist) - Math.sin(latRad) * Math.sin(pLat),
+      );
+    coords.push([(pLng * 180) / Math.PI, (pLat * 180) / Math.PI]);
+  }
 
-  useEffect(() => {
-    return () => {
-      if (circleRef.current) {
-        circleRef.current.setMap(null);
-        circleRef.current = null;
-      }
-    };
-  }, []);
-
-  return null;
+  return {
+    type: 'Feature' as const,
+    properties: {},
+    geometry: {
+      type: 'Polygon' as const,
+      coordinates: [coords],
+    },
+  };
 }
 
-function CameraController({
-  lat,
-  lng,
-  radiusKm,
-  cameraVersion,
-  recenterVersion,
-  focusTarget,
-  hasActiveRoute,
-  onProgrammaticMove,
-}: {
-  lat: number;
-  lng: number;
-  radiusKm: number;
-  cameraVersion: number;
-  recenterVersion: number;
-  focusTarget: { lat: number; lng: number; version: number } | null;
-  hasActiveRoute: boolean;
-  onProgrammaticMove: (centeredOnUser: boolean) => void;
-}) {
-  const map = useMap();
-  // Seed refs with current versions so mount / theme remount stays on defaultCenter without jumping.
-  const lastVersionRef = useRef<number>(cameraVersion);
-  const lastRecenterRef = useRef<number>(recenterVersion);
-  const lastFocusRef = useRef<number>(focusTarget?.version ?? -1);
-  const onMoveRef = useRef(onProgrammaticMove);
-
-  useEffect(() => {
-    onMoveRef.current = onProgrammaticMove;
-  });
-
-  useEffect(() => {
-    if (!map) return;
-    const isExplicitRecenter = lastRecenterRef.current !== recenterVersion;
-    const isCameraChange = lastVersionRef.current !== cameraVersion;
-    if (!isExplicitRecenter && (!isCameraChange || hasActiveRoute)) return;
-
-    lastVersionRef.current = cameraVersion;
-    lastRecenterRef.current = recenterVersion;
-    onMoveRef.current(true);
-    const targetZoom = zoomForRadius(radiusKm);
-    if (map.getZoom() !== targetZoom) map.setZoom(targetZoom);
-    map.panTo({ lat, lng });
-  }, [map, lat, lng, radiusKm, cameraVersion, recenterVersion, hasActiveRoute]);
-
-  const focusLat = focusTarget?.lat ?? NaN;
-  const focusLng = focusTarget?.lng ?? NaN;
-  const focusVersion = focusTarget?.version ?? -1;
-
-  useEffect(() => {
-    if (!map || focusVersion < 0 || !Number.isFinite(focusLat) || !Number.isFinite(focusLng)) {
-      return;
-    }
-    if (lastFocusRef.current === focusVersion) return;
-    lastFocusRef.current = focusVersion;
-    onMoveRef.current(false);
-    const currentZoom = map.getZoom() ?? 13;
-    if (currentZoom < 14) map.setZoom(14);
-    map.panTo({ lat: focusLat, lng: focusLng });
-  }, [map, focusLat, focusLng, focusVersion]);
-
-  return null;
+function emptyFeatureCollection() {
+  return {
+    type: 'FeatureCollection' as const,
+    features: [],
+  };
 }
 
-type ComputeRoutesPromise = ReturnType<typeof google.maps.routes.Route.computeRoutes>;
+function updateUserDotElement(root: HTMLDivElement, tracking: boolean): void {
+  root.className = 'relative z-40 flex h-4 w-4 items-center justify-center pointer-events-none';
+  root.setAttribute('aria-label', tracking ? 'Tu ubicación actual' : 'Centro de búsqueda');
+  root.replaceChildren();
 
-function RouteOverlay({
-  isDark,
-  originLat,
-  originLng,
-  target,
-  onRouteSummary,
-  onRouteState,
-  onProgrammaticMove,
-}: {
-  isDark: boolean;
-  originLat: number;
-  originLng: number;
-  target: StationResult | null;
-  onRouteSummary: (summary: RouteSummary | null) => void;
-  onRouteState: (state: { loading: boolean; error: string | null }) => void;
-  onProgrammaticMove: (centeredOnUser: boolean) => void;
-}) {
-  const map = useMap();
-  const routesLib = useMapsLibrary('routes');
+  if (tracking) {
+    const halo = document.createElement('span');
+    halo.className =
+      'absolute h-8 w-8 rounded-full bg-blue-500/25 animate-ping dark:bg-blue-400/35';
+    halo.setAttribute('aria-hidden', 'true');
+    root.appendChild(halo);
+  }
 
-  const polylinesRef = useRef<google.maps.Polyline[]>([]);
-  const lastFetchedKeyRef = useRef<string | null>(null);
-  const inFlightRef = useRef<{ key: string; promise: ComputeRoutesPromise } | null>(null);
-  const isDarkRef = useRef(isDark);
-  const onSummaryRef = useRef(onRouteSummary);
-  const onStateRef = useRef(onRouteState);
-  const onMoveRef = useRef(onProgrammaticMove);
+  const dot = document.createElement('span');
+  dot.className =
+    'h-4 w-4 rounded-full border-[2.5px] border-white bg-blue-600 shadow-md dark:border-slate-900 dark:bg-blue-500';
+  root.appendChild(dot);
+}
 
-  useEffect(() => {
-    isDarkRef.current = isDark;
-    polylinesRef.current.forEach((line) => {
-      line.setOptions({ strokeColor: isDark ? '#60a5fa' : '#1d4ed8' });
-    });
-  }, [isDark]);
+function updateStationPinElement(
+  root: HTMLButtonElement,
+  name: string,
+  priceText: string,
+  tier: StationResult['priceTier'],
+  isTop: boolean,
+  isSelected: boolean,
+): void {
+  let zClass = 'z-10';
+  let pinClasses =
+    'bg-slate-900 text-white border-white/90 dark:bg-slate-100 dark:text-slate-950 dark:border-slate-900/90';
+  let arrowColor = 'border-t-slate-900 dark:border-t-slate-100';
 
-  useEffect(() => {
-    onSummaryRef.current = onRouteSummary;
-    onStateRef.current = onRouteState;
-    onMoveRef.current = onProgrammaticMove;
-  });
+  if (isSelected) {
+    zClass = 'z-50';
+    pinClasses =
+      'bg-blue-700 text-white border-white ring-2 ring-blue-700/35 scale-110 dark:bg-blue-600 dark:border-white dark:ring-blue-400/45';
+    arrowColor = 'border-t-blue-700 dark:border-t-blue-600';
+  } else if (isTop) {
+    zClass = 'z-30';
+    pinClasses =
+      'bg-emerald-700 text-white border-white ring-2 ring-emerald-700/25 dark:bg-emerald-500 dark:text-slate-950 dark:border-slate-900 dark:ring-emerald-400/35';
+    arrowColor = 'border-t-emerald-700 dark:border-t-emerald-500';
+  } else if (tier === 'low') {
+    zClass = 'z-20';
+    pinClasses =
+      'bg-emerald-800 text-white border-white/90 dark:bg-emerald-700 dark:text-white dark:border-slate-900/90';
+    arrowColor = 'border-t-emerald-800 dark:border-t-emerald-700';
+  } else if (tier === 'high') {
+    pinClasses =
+      'bg-white text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-600';
+    arrowColor = 'border-t-white dark:border-t-slate-800';
+  }
 
-  const targetId = target?.id ?? '';
-  const destLat = target?.lat ?? NaN;
-  const destLng = target?.lng ?? NaN;
-  const originKey = `${originLat.toFixed(5)},${originLng.toFixed(5)}`;
-  const destKey = targetId ? `${destLat.toFixed(5)},${destLng.toFixed(5)}` : '';
+  root.type = 'button';
+  root.className = `${zClass} inline-flex w-max flex-col items-center cursor-pointer select-none border-0 bg-transparent p-0 focus-visible:outline-none`;
+  root.title = `${name} — ${priceText}`;
+  root.setAttribute('aria-label', `${name}, ${priceText}`);
 
-  useEffect(() => {
-    if (!destKey) {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-      lastFetchedKeyRef.current = null;
-      inFlightRef.current = null;
-      onSummaryRef.current(null);
-      onStateRef.current({ loading: false, error: null });
-      return;
-    }
+  const badge = document.createElement('span');
+  badge.className = `font-mono-num inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-semibold leading-tight shadow-sm whitespace-nowrap transition-transform duration-150 ${pinClasses}`;
 
-    if (!routesLib || !map) return;
+  if (isTop) {
+    const rank = document.createElement('span');
+    rank.className = 'text-[10px] font-sans font-bold';
+    rank.textContent = '#1';
+    badge.appendChild(rank);
+  }
 
-    const requestKey = `${originKey}->${destKey}:${targetId}`;
-    if (lastFetchedKeyRef.current === requestKey) {
-      polylinesRef.current.forEach((p) => {
-        if (p.getMap() !== map) p.setMap(map);
-      });
-      return;
-    }
+  badge.appendChild(document.createTextNode(priceText));
 
-    let cancelled = false;
-    let activePromise: ComputeRoutesPromise;
+  const arrow = document.createElement('span');
+  arrow.className = `h-0 w-0 border-x-[5px] border-t-[5px] border-x-transparent ${arrowColor}`;
+  arrow.setAttribute('aria-hidden', 'true');
 
-    if (inFlightRef.current?.key === requestKey) {
-      activePromise = inFlightRef.current.promise;
-    } else {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-      lastFetchedKeyRef.current = null;
+  root.replaceChildren(badge, arrow);
+}
 
-      // Doc URI: https://developers.google.com/maps/documentation/javascript/routes?utm_campaign=gmp_mcp_codeassist_v1_aistudio
-      activePromise = routesLib.Route.computeRoutes({
-        origin: { lat: originLat, lng: originLng },
-        destination: { lat: destLat, lng: destLng },
-        travelMode: 'DRIVING',
-        fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
-      });
-      inFlightRef.current = { key: requestKey, promise: activePromise };
-    }
-
-    onStateRef.current({ loading: true, error: null });
-
-    activePromise
-      .then(({ routes }) => {
-        if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) inFlightRef.current = null;
-        lastFetchedKeyRef.current = requestKey;
-
-        const primary = routes?.[0];
-        if (!primary) {
-          onSummaryRef.current(null);
-          onStateRef.current({ loading: false, error: 'No se encontró ruta.' });
-          return;
-        }
-
-        const newLines = primary.createPolylines();
-        const strokeColor = isDarkRef.current ? '#60a5fa' : '#1d4ed8';
-        newLines.forEach((line: google.maps.Polyline) => {
-          line.setOptions({
-            strokeColor,
-            strokeOpacity: 0.92,
-            strokeWeight: 5,
-            zIndex: 50,
-          });
-          line.setMap(map);
-        });
-        polylinesRef.current = newLines;
-
-        if (primary.viewport) {
-          onMoveRef.current(false);
-          map.fitBounds(primary.viewport, { top: 80, right: 48, bottom: 210, left: 48 });
-        }
-
-        onSummaryRef.current({
-          stationId: targetId,
-          distanceMeters: primary.distanceMeters ?? 0,
-          durationMillis: primary.durationMillis ?? 0,
-        });
-        onStateRef.current({ loading: false, error: null });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) inFlightRef.current = null;
-        lastFetchedKeyRef.current = requestKey;
-        onSummaryRef.current(null);
-
-        if (isQuotaError(err)) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-          onStateRef.current({
-            loading: false,
-            error: 'Cuota de rutas alcanzada. Usa "Abrir en Maps".',
-          });
-        } else {
-          onStateRef.current({
-            loading: false,
-            error: 'No se pudo calcular la ruta.',
-          });
-        }
-      });
-
-    return () => {
-      cancelled = true;
+interface OsrmResponse {
+  routes?: Array<{
+    distance?: number;
+    duration?: number;
+    geometry?: {
+      coordinates?: unknown;
     };
-  }, [routesLib, map, originKey, destKey, originLat, originLng, destLat, destLng, targetId]);
+  }>;
+}
 
-  useEffect(() => {
-    return () => {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-    };
-  }, []);
-
-  return null;
+interface StationMarkerEntry {
+  marker: maplibregl.Marker;
+  element: HTMLButtonElement;
+  station: StationResult;
+  signature: string;
 }
 
 export function FuelMap({
   isDark,
   userPoint,
+  liveLocation,
   radiusKm,
   isAreaMode,
   fuelLabel,
@@ -353,6 +221,19 @@ export function FuelMap({
   onRouteSummary,
   onRouteState,
 }: FuelMapProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<maplibregl.Map | null>(null);
+  const styleReadyRef = useRef<boolean>(false);
+  const userMarkerRef = useRef<{
+    marker: maplibregl.Marker;
+    element: HTMLDivElement;
+    tracking: boolean;
+  } | null>(null);
+  const stationMarkersRef = useRef<Map<string, StationMarkerEntry>>(new Map());
+  const routeCoordsRef = useRef<Array<[number, number]> | null>(null);
+  const lastRouteKeyRef = useRef<string | null>(null);
+
+  const [mapError, setMapError] = useState<string | null>(null);
   const [pendingArea, setPendingArea] = useState<{
     lat: number;
     lng: number;
@@ -360,21 +241,47 @@ export function FuelMap({
     zoom: number;
   } | null>(null);
   const [isPannedAway, setIsPannedAway] = useState(false);
-  const suppressIdleUntilRef = useRef<number>(Date.now() + 1200);
+
+  const suppressMoveUntilRef = useRef<number>(Date.now() + 900);
+  const lastCameraVersionRef = useRef<number>(cameraVersion);
+  const lastRecenterVersionRef = useRef<number>(recenterVersion);
+  const lastFocusVersionRef = useRef<number>(focusTarget?.version ?? -1);
+  const lastSearchZoomRef = useRef<number>(zoomForRadius(radiusKm));
+  const initialRef = useRef({
+    lat: userPoint.lat,
+    lng: userPoint.lng,
+    zoom: zoomForRadius(radiusKm),
+    dark: isDark,
+  });
+  const lastStyleDarkRef = useRef<boolean>(isDark);
+
   const userPointRef = useRef(userPoint);
+  const liveLocationRef = useRef(liveLocation);
+  const radiusKmRef = useRef(radiusKm);
   const routeTargetRef = useRef(routeTarget);
   const isAreaModeRef = useRef(isAreaMode);
   const isTruncatedRef = useRef(totalInArea > stations.length);
-  const lastSearchZoomRef = useRef<number>(zoomForRadius(radiusKm));
+  const isDarkRef = useRef(isDark);
+  const onSelectStationRef = useRef(onSelectStation);
+  const onRouteSummaryRef = useRef(onRouteSummary);
+  const onRouteStateRef = useRef(onRouteState);
 
   useEffect(() => {
     userPointRef.current = userPoint;
-  }, [userPoint]);
-
-  useEffect(() => {
+    liveLocationRef.current = liveLocation;
+    radiusKmRef.current = radiusKm;
+    routeTargetRef.current = routeTarget;
     isAreaModeRef.current = isAreaMode;
     isTruncatedRef.current = totalInArea > stations.length;
-  }, [isAreaMode, totalInArea, stations.length]);
+    isDarkRef.current = isDark;
+    onSelectStationRef.current = onSelectStation;
+    onRouteSummaryRef.current = onRouteSummary;
+    onRouteStateRef.current = onRouteState;
+  });
+
+  useEffect(() => {
+    if (routeTarget) setPendingArea(null);
+  }, [routeTarget]);
 
   useEffect(() => {
     if (!isAreaMode) {
@@ -382,219 +289,552 @@ export function FuelMap({
     }
   }, [isAreaMode, radiusKm, cameraVersion, recenterVersion]);
 
-  useEffect(() => {
-    routeTargetRef.current = routeTarget;
-    if (routeTarget) setPendingArea(null);
-  }, [routeTarget]);
-
-  // Prevent "Buscar en esta zona" from flashing when GoogleMap remounts for colorScheme switch.
-  useEffect(() => {
-    suppressIdleUntilRef.current = Date.now() + 1200;
-    setPendingArea(null);
-    setIsPannedAway(false);
-  }, [isDark]);
-
   const markProgrammaticMove = useCallback((centeredOnUser = true) => {
-    suppressIdleUntilRef.current = Date.now() + 1200;
+    suppressMoveUntilRef.current = Date.now() + 700;
     setPendingArea(null);
     setIsPannedAway(!centeredOnUser);
   }, []);
 
-  const handleDragStart = useCallback(() => {
-    suppressIdleUntilRef.current = 0;
-    setIsPannedAway(true);
+  const syncVectorOverlays = useCallback(() => {
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+
+    const dark = isDarkRef.current;
+    const pt = userPointRef.current;
+    const rKm = radiusKmRef.current;
+    const areaMode = isAreaModeRef.current;
+    const routeCoords = routeCoordsRef.current;
+
+    const radiusData = areaMode
+      ? emptyFeatureCollection()
+      : createCircleFeature(pt.lng, pt.lat, rKm);
+
+    const existingRadius = map.getSource(RADIUS_SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
+    if (existingRadius) {
+      existingRadius.setData(radiusData);
+      map.setPaintProperty(RADIUS_FILL_ID, 'fill-color', dark ? '#10b981' : '#047857');
+      map.setPaintProperty(RADIUS_FILL_ID, 'fill-opacity', dark ? 0.1 : 0.05);
+      map.setPaintProperty(RADIUS_LINE_ID, 'line-color', dark ? '#10b981' : '#047857');
+      map.setPaintProperty(RADIUS_LINE_ID, 'line-opacity', dark ? 0.45 : 0.3);
+    } else {
+      map.addSource(RADIUS_SOURCE_ID, { type: 'geojson', data: radiusData });
+      map.addLayer({
+        id: RADIUS_FILL_ID,
+        type: 'fill',
+        source: RADIUS_SOURCE_ID,
+        paint: {
+          'fill-color': dark ? '#10b981' : '#047857',
+          'fill-opacity': dark ? 0.1 : 0.05,
+        },
+      });
+      map.addLayer({
+        id: RADIUS_LINE_ID,
+        type: 'line',
+        source: RADIUS_SOURCE_ID,
+        paint: {
+          'line-color': dark ? '#10b981' : '#047857',
+          'line-opacity': dark ? 0.45 : 0.3,
+          'line-width': 1.5,
+        },
+      });
+    }
+
+    const routeData =
+      routeCoords && routeCoords.length >= 2
+        ? {
+            type: 'Feature' as const,
+            properties: {},
+            geometry: { type: 'LineString' as const, coordinates: routeCoords },
+          }
+        : emptyFeatureCollection();
+
+    const existingRoute = map.getSource(ROUTE_SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
+    if (existingRoute) {
+      existingRoute.setData(routeData);
+      map.setPaintProperty(ROUTE_LINE_ID, 'line-color', dark ? '#60a5fa' : '#1d4ed8');
+    } else {
+      map.addSource(ROUTE_SOURCE_ID, { type: 'geojson', data: routeData });
+      map.addLayer({
+        id: ROUTE_LINE_ID,
+        type: 'line',
+        source: ROUTE_SOURCE_ID,
+        layout: {
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': dark ? '#60a5fa' : '#1d4ed8',
+          'line-width': 5,
+          'line-opacity': 0.92,
+        },
+      });
+    }
   }, []);
 
-  const handleIdle = useCallback((event: MapEvent) => {
-    if (Date.now() < suppressIdleUntilRef.current) return;
-    const center = event.map.getCenter();
-    if (!center) return;
-    const lat = center.lat();
-    const lng = center.lng();
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+  // Initialize MapLibre GL map once.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || mapRef.current) return;
 
-    const movedKm = approxDistanceKm(
-      lat,
-      lng,
-      userPointRef.current.lat,
-      userPointRef.current.lng,
-    );
-    setIsPannedAway(movedKm >= 0.05);
+    const initial = initialRef.current;
+    let map: maplibregl.Map;
+    try {
+      map = new maplibregl.Map({
+        container: el,
+        style: initial.dark ? DARK_STYLE_URL : LIGHT_STYLE_URL,
+        center: [initial.lng, initial.lat],
+        zoom: initial.zoom,
+        minZoom: 3,
+        maxZoom: 18,
+        attributionControl: false,
+        dragRotate: false,
+        pitchWithRotate: false,
+        touchPitch: false,
+      });
+    } catch {
+      setMapError('Tu navegador no permite mostrar el mapa interactivo (WebGL desactivado).');
+      return;
+    }
 
-    if (routeTargetRef.current) return;
-    const rawBounds = event.map.getBounds();
-    const zoom = event.map.getZoom() ?? lastSearchZoomRef.current;
-    const zoomedOut = zoom <= lastSearchZoomRef.current - 0.9;
-    const zoomedInForDetail =
-      (isAreaModeRef.current || isTruncatedRef.current) &&
-      zoom >= lastSearchZoomRef.current + 0.9;
+    map.touchZoomRotate.disableRotation();
+    map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-right');
 
-    if (rawBounds && (movedKm >= 0.4 || zoomedOut || zoomedInForDetail)) {
-      const ne = rawBounds.getNorthEast();
-      const sw = rawBounds.getSouthWest();
-      const north = ne.lat();
-      const south = sw.lat();
-      const east = ne.lng();
-      const west = sw.lng();
-      if (
-        Number.isFinite(north) &&
-        Number.isFinite(south) &&
-        Number.isFinite(east) &&
-        Number.isFinite(west) &&
-        north > south &&
-        east > west
-      ) {
-        setPendingArea({ lat, lng, bounds: { north, south, east, west }, zoom });
-        return;
+    const handleStyleLoad = () => {
+      styleReadyRef.current = true;
+      syncVectorOverlays();
+    };
+
+    const handleDragStart = () => {
+      suppressMoveUntilRef.current = 0;
+      setIsPannedAway(true);
+    };
+
+    const handleZoomStart = (e: maplibregl.MapLibreEvent) => {
+      if (e.originalEvent) {
+        suppressMoveUntilRef.current = 0;
+      }
+    };
+
+    const handleMoveEnd = () => {
+      if (Date.now() < suppressMoveUntilRef.current) return;
+      const center = map.getCenter();
+      if (!Number.isFinite(center.lat) || !Number.isFinite(center.lng)) return;
+
+      const movedFromSearchKm = approxDistanceKm(
+        center.lat,
+        center.lng,
+        userPointRef.current.lat,
+        userPointRef.current.lng,
+      );
+      const gpsAnchor = liveLocationRef.current;
+      const movedFromGpsKm = gpsAnchor
+        ? approxDistanceKm(center.lat, center.lng, gpsAnchor.lat, gpsAnchor.lng)
+        : movedFromSearchKm;
+      setIsPannedAway(movedFromGpsKm >= 0.06);
+
+      const movedKm = movedFromSearchKm;
+
+      if (routeTargetRef.current) return;
+      const bounds = map.getBounds();
+      const zoom = map.getZoom();
+      const zoomedOut = zoom <= lastSearchZoomRef.current - 0.9;
+      const zoomedInForDetail =
+        (isAreaModeRef.current || isTruncatedRef.current) &&
+        zoom >= lastSearchZoomRef.current + 0.9;
+
+      if (movedKm >= 0.4 || zoomedOut || zoomedInForDetail) {
+        const north = bounds.getNorth();
+        const south = bounds.getSouth();
+        const east = bounds.getEast();
+        const west = bounds.getWest();
+        if (
+          Number.isFinite(north) &&
+          Number.isFinite(south) &&
+          Number.isFinite(east) &&
+          Number.isFinite(west) &&
+          north > south &&
+          east > west
+        ) {
+          setPendingArea({
+            lat: center.lat,
+            lng: center.lng,
+            bounds: { north, south, east, west },
+            zoom,
+          });
+          return;
+        }
+      }
+      setPendingArea(null);
+    };
+
+    map.on('style.load', handleStyleLoad);
+    map.on('dragstart', handleDragStart);
+    map.on('zoomstart', handleZoomStart);
+    map.on('moveend', handleMoveEnd);
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (el.offsetWidth > 0 && el.offsetHeight > 0) {
+        map.resize();
+      }
+    });
+    resizeObserver.observe(el);
+
+    mapRef.current = map;
+    lastStyleDarkRef.current = initial.dark;
+
+    return () => {
+      resizeObserver.disconnect();
+      map.off('style.load', handleStyleLoad);
+      map.off('dragstart', handleDragStart);
+      map.off('zoomstart', handleZoomStart);
+      map.off('moveend', handleMoveEnd);
+      for (const entry of stationMarkersRef.current.values()) {
+        entry.marker.remove();
+      }
+      stationMarkersRef.current.clear();
+      if (userMarkerRef.current) {
+        userMarkerRef.current.marker.remove();
+        userMarkerRef.current = null;
+      }
+      styleReadyRef.current = false;
+      map.remove();
+      mapRef.current = null;
+      lastRouteKeyRef.current = null;
+    };
+  }, [syncVectorOverlays]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || lastStyleDarkRef.current === isDark) return;
+    lastStyleDarkRef.current = isDark;
+    styleReadyRef.current = false;
+    map.setStyle(isDark ? DARK_STYLE_URL : LIGHT_STYLE_URL, { diff: false });
+  }, [isDark]);
+
+  useEffect(() => {
+    syncVectorOverlays();
+  }, [userPoint.lat, userPoint.lng, radiusKm, isAreaMode, isDark, syncVectorOverlays]);
+
+  const gpsTracking = gpsStatus === 'tracking';
+  const liveLat = liveLocation?.lat ?? NaN;
+  const liveLng = liveLocation?.lng ?? NaN;
+  const hasLiveLocation = Number.isFinite(liveLat) && Number.isFinite(liveLng);
+
+  // Render the blue location dot strictly at the user's real GPS position.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const existing = userMarkerRef.current;
+    if (!hasLiveLocation) {
+      if (existing) {
+        existing.marker.remove();
+        userMarkerRef.current = null;
+      }
+      return;
+    }
+
+    if (!existing) {
+      const element = document.createElement('div');
+      updateUserDotElement(element, gpsTracking);
+      const marker = new maplibregl.Marker({ element, anchor: 'center' })
+        .setLngLat([liveLng, liveLat])
+        .addTo(map);
+      userMarkerRef.current = { marker, element, tracking: gpsTracking };
+    } else {
+      existing.marker.setLngLat([liveLng, liveLat]);
+      if (existing.tracking !== gpsTracking) {
+        updateUserDotElement(existing.element, gpsTracking);
+        existing.tracking = gpsTracking;
       }
     }
-    setPendingArea(null);
-  }, []);
+  }, [hasLiveLocation, liveLat, liveLng, gpsTracking]);
 
-  const orderedStations = useMemo(() => {
-    return [...stations]
-      .sort((a, b) => b.lat - a.lat)
-      .map((st, idx) => ({ station: st, baseZ: idx + 1 }));
-  }, [stations]);
+  // Camera updates: explicit GPS recenter zooms close like Maps; radius/initial fix frames the radius.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const isExplicitRecenter = lastRecenterVersionRef.current !== recenterVersion;
+    const isCameraChange = lastCameraVersionRef.current !== cameraVersion;
+    if (!isExplicitRecenter && (!isCameraChange || routeTarget !== null)) return;
+
+    lastCameraVersionRef.current = cameraVersion;
+    lastRecenterVersionRef.current = recenterVersion;
+
+    const targetLat = isExplicitRecenter && hasLiveLocation ? liveLat : userPoint.lat;
+    const targetLng = isExplicitRecenter && hasLiveLocation ? liveLng : userPoint.lng;
+    const targetZoom = isExplicitRecenter
+      ? Math.max(map.getZoom(), RECENTER_ZOOM)
+      : zoomForRadius(radiusKm);
+
+    const currentCenter = map.getCenter();
+    const jumpFar = approxDistanceKm(currentCenter.lat, currentCenter.lng, targetLat, targetLng) > 60;
+
+    markProgrammaticMove(isExplicitRecenter || userPoint.source === 'gps');
+    if (jumpFar) {
+      map.jumpTo({ center: [targetLng, targetLat], zoom: targetZoom });
+    } else {
+      map.easeTo({
+        center: [targetLng, targetLat],
+        zoom: targetZoom,
+        duration: isExplicitRecenter ? 420 : 350,
+      });
+    }
+  }, [
+    userPoint.lat,
+    userPoint.lng,
+    userPoint.source,
+    hasLiveLocation,
+    liveLat,
+    liveLng,
+    radiusKm,
+    cameraVersion,
+    recenterVersion,
+    routeTarget,
+    markProgrammaticMove,
+  ]);
+
+  const focusLat = focusTarget?.lat ?? NaN;
+  const focusLng = focusTarget?.lng ?? NaN;
+  const focusVersion = focusTarget?.version ?? -1;
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || focusVersion < 0 || !Number.isFinite(focusLat) || !Number.isFinite(focusLng)) {
+      return;
+    }
+    if (lastFocusVersionRef.current === focusVersion) return;
+    lastFocusVersionRef.current = focusVersion;
+    markProgrammaticMove(false);
+    map.easeTo({
+      center: [focusLng, focusLat],
+      zoom: Math.max(map.getZoom(), 13.5),
+      duration: 350,
+    });
+  }, [focusLat, focusLng, focusVersion, markProgrammaticMove]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const activeIds = new Set<string>();
+    const registry = stationMarkersRef.current;
+
+    for (const station of stations) {
+      activeIds.add(station.id);
+      const isSelected = station.id === selectedStationId;
+      const isTop = station.id === topStationId;
+      const priceText = formatPrice(station.selectedPrice);
+      const signature = `${station.lat.toFixed(6)}|${station.lng.toFixed(6)}|${priceText}|${station.priceTier}|${isTop ? 1 : 0}|${isSelected ? 1 : 0}`;
+      const existing = registry.get(station.id);
+
+      if (existing) {
+        existing.station = station;
+        if (existing.signature !== signature) {
+          existing.marker.setLngLat([station.lng, station.lat]);
+          updateStationPinElement(
+            existing.element,
+            station.name,
+            priceText,
+            station.priceTier,
+            isTop,
+            isSelected,
+          );
+          existing.signature = signature;
+        }
+      } else {
+        const element = document.createElement('button');
+        updateStationPinElement(element, station.name, priceText, station.priceTier, isTop, isSelected);
+        const marker = new maplibregl.Marker({ element, anchor: 'bottom' })
+          .setLngLat([station.lng, station.lat])
+          .addTo(map);
+        const entry: StationMarkerEntry = { marker, element, station, signature };
+        element.addEventListener('click', (event) => {
+          event.stopPropagation();
+          onSelectStationRef.current(entry.station);
+        });
+        registry.set(station.id, entry);
+      }
+    }
+
+    for (const [id, entry] of registry.entries()) {
+      if (!activeIds.has(id)) {
+        entry.marker.remove();
+        registry.delete(id);
+      }
+    }
+  }, [stations, selectedStationId, topStationId]);
+
+  // Always compute driving routes from the user's real GPS location (never from a searched area center).
+  const targetId = routeTarget?.id ?? '';
+  const destLat = routeTarget?.lat ?? NaN;
+  const destLng = routeTarget?.lng ?? NaN;
+  const originKey = hasLiveLocation ? `${liveLat.toFixed(4)},${liveLng.toFixed(4)}` : '';
+  const destKey = targetId ? `${destLat.toFixed(5)},${destLng.toFixed(5)}` : '';
+  const waitingForGpsForRoute = Boolean(destKey) && !hasLiveLocation && gpsStatus === 'locating';
+
+  useEffect(() => {
+    const map = mapRef.current;
+
+    if (!destKey || !Number.isFinite(destLat) || !Number.isFinite(destLng)) {
+      if (routeCoordsRef.current !== null) {
+        routeCoordsRef.current = null;
+        syncVectorOverlays();
+      }
+      lastRouteKeyRef.current = null;
+      onRouteSummaryRef.current(null);
+      onRouteStateRef.current({ loading: false, error: null });
+      return;
+    }
+
+    if (!map) return;
+
+    if (!hasLiveLocation) {
+      if (routeCoordsRef.current !== null) {
+        routeCoordsRef.current = null;
+        syncVectorOverlays();
+      }
+      lastRouteKeyRef.current = null;
+      onRouteSummaryRef.current(null);
+      if (waitingForGpsForRoute) {
+        onRouteStateRef.current({ loading: true, error: null });
+      } else {
+        onRouteStateRef.current({
+          loading: false,
+          error: 'Activa tu ubicación para trazar la ruta o usa "Abrir en Maps".',
+        });
+      }
+      return;
+    }
+
+    const requestKey = `${originKey}->${destKey}:${targetId}`;
+    if (lastRouteKeyRef.current === requestKey && routeCoordsRef.current) {
+      return;
+    }
+
+    if (routeCoordsRef.current !== null) {
+      routeCoordsRef.current = null;
+      syncVectorOverlays();
+    }
+
+    const origin = liveLocationRef.current;
+    if (!origin) return;
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 12000);
+    onRouteStateRef.current({ loading: true, error: null });
+
+    const url = `https://router.project-osrm.org/route/v1/driving/${origin.lng.toFixed(6)},${origin.lat.toFixed(6)};${destLng.toFixed(6)},${destLat.toFixed(6)}?overview=full&geometries=geojson`;
+
+    fetch(url, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('OSRM_ERROR');
+        return (await res.json()) as OsrmResponse;
+      })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const primary = data?.routes?.[0];
+        const rawCoords = primary?.geometry?.coordinates;
+        if (!primary || !Array.isArray(rawCoords) || rawCoords.length < 2) {
+          onRouteSummaryRef.current(null);
+          onRouteStateRef.current({ loading: false, error: 'No se encontró ruta.' });
+          return;
+        }
+
+        const coords: Array<[number, number]> = [];
+        for (const pt of rawCoords) {
+          if (
+            Array.isArray(pt) &&
+            pt.length >= 2 &&
+            typeof pt[0] === 'number' &&
+            typeof pt[1] === 'number' &&
+            Number.isFinite(pt[0]) &&
+            Number.isFinite(pt[1])
+          ) {
+            coords.push([pt[0], pt[1]]);
+          }
+        }
+
+        if (coords.length < 2) {
+          onRouteSummaryRef.current(null);
+          onRouteStateRef.current({ loading: false, error: 'No se encontró ruta.' });
+          return;
+        }
+
+        routeCoordsRef.current = coords;
+        lastRouteKeyRef.current = requestKey;
+        syncVectorOverlays();
+
+        const bounds = new maplibregl.LngLatBounds(coords[0], coords[0]);
+        for (const coord of coords) {
+          bounds.extend(coord);
+        }
+        markProgrammaticMove(false);
+        map.fitBounds(bounds, {
+          padding: { top: 80, right: 48, bottom: 210, left: 48 },
+          duration: 450,
+        });
+
+        onRouteSummaryRef.current({
+          stationId: targetId,
+          distanceMeters: typeof primary.distance === 'number' ? primary.distance : 0,
+          durationMillis: typeof primary.duration === 'number' ? primary.duration * 1000 : 0,
+        });
+        onRouteStateRef.current({ loading: false, error: null });
+      })
+      .catch(() => {
+        if (controller.signal.aborted && !timedOut) {
+          return;
+        }
+        onRouteSummaryRef.current(null);
+        onRouteStateRef.current({
+          loading: false,
+          error: timedOut
+            ? 'La ruta tardó demasiado. Usa "Abrir en Maps".'
+            : 'No se pudo calcular la ruta. Usa "Abrir en Maps".',
+        });
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+      });
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    originKey,
+    destKey,
+    hasLiveLocation,
+    waitingForGpsForRoute,
+    destLat,
+    destLng,
+    targetId,
+    markProgrammaticMove,
+    syncVectorOverlays,
+  ]);
 
   const hasRouteBanner = (routeLoading || routeSummary || routeError) && routeTarget;
-  const gpsTracking = gpsStatus === 'tracking';
   const gpsLocating = gpsStatus === 'locating';
   const hasSelected = selectedStationId !== null;
 
   return (
-    <div className="relative h-full w-full bg-slate-100 dark:bg-slate-950">
-      <GoogleMap
-        key={isDark ? 'dark' : 'light'}
-        colorScheme={isDark ? 'DARK' : 'LIGHT'}
-        mapId="DEMO_MAP_ID"
-        internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-        defaultCenter={{
-          lat: userPoint.lat,
-          lng: userPoint.lng,
-        }}
-        defaultZoom={isAreaMode ? lastSearchZoomRef.current : zoomForRadius(radiusKm)}
-        gestureHandling="greedy"
-        clickableIcons={false}
-        disableDefaultUI={true}
-        cameraControl={false}
-        zoomControl={false}
-        streetViewControl={false}
-        mapTypeControl={false}
-        fullscreenControl={false}
-        rotateControl={false}
-        scaleControl={false}
-        onDragstart={handleDragStart}
-        onIdle={handleIdle}
-        className="h-full w-full"
-      >
-        {!isAreaMode && (
-          <RadiusCircle
-            lat={userPoint.lat}
-            lng={userPoint.lng}
-            radiusKm={radiusKm}
-            isDark={isDark}
-          />
-        )}
+    <div className="relative h-full w-full bg-[#f8f4f0] dark:bg-[#0c0c0c]">
+      <div ref={containerRef} className="isolate z-0 h-full w-full" />
 
-        <CameraController
-          lat={userPoint.lat}
-          lng={userPoint.lng}
-          radiusKm={radiusKm}
-          cameraVersion={cameraVersion}
-          recenterVersion={recenterVersion}
-          focusTarget={focusTarget}
-          hasActiveRoute={routeTarget !== null}
-          onProgrammaticMove={markProgrammaticMove}
-        />
+      {mapError && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center px-6 text-center">
+          <p className="max-w-xs rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+            {mapError}
+          </p>
+        </div>
+      )}
 
-        <RouteOverlay
-          isDark={isDark}
-          originLat={userPoint.lat}
-          originLng={userPoint.lng}
-          target={routeTarget}
-          onRouteSummary={onRouteSummary}
-          onRouteState={onRouteState}
-          onProgrammaticMove={markProgrammaticMove}
-        />
-
-        {/* Reference / live GPS marker */}
-        <AdvancedMarker
-          position={{ lat: userPoint.lat, lng: userPoint.lng }}
-          zIndex={900}
-          anchorPoint={AdvancedMarkerAnchorPoint.CENTER}
-          title={gpsTracking ? 'Tu ubicación actual' : 'Centro de búsqueda'}
-        >
-          <div className="relative flex items-center justify-center">
-            {gpsTracking && (
-              <span
-                className="absolute h-8 w-8 rounded-full bg-blue-500/25 animate-ping dark:bg-blue-400/35"
-                aria-hidden="true"
-              />
-            )}
-            <span className="h-4 w-4 rounded-full border-[2.5px] border-white bg-blue-600 shadow-md dark:border-slate-900 dark:bg-blue-500" />
-          </div>
-        </AdvancedMarker>
-
-        {/* Station price pins */}
-        {orderedStations.map(({ station, baseZ }) => {
-          const isSelected = station.id === selectedStationId;
-          const isTop = station.id === topStationId;
-
-          let zIndex = baseZ;
-          if (station.priceTier === 'low') zIndex += 150;
-          if (isTop) zIndex = 880;
-          if (isSelected) zIndex = 1000;
-
-          let pinClasses =
-            'bg-slate-900 text-white border-white/90 dark:bg-slate-100 dark:text-slate-950 dark:border-slate-900/90';
-          let arrowColor = 'border-t-slate-900 dark:border-t-slate-100';
-
-          if (isSelected) {
-            pinClasses =
-              'bg-blue-700 text-white border-white ring-2 ring-blue-700/35 scale-110 dark:bg-blue-600 dark:border-white dark:ring-blue-400/45';
-            arrowColor = 'border-t-blue-700 dark:border-t-blue-600';
-          } else if (isTop) {
-            pinClasses =
-              'bg-emerald-700 text-white border-white ring-2 ring-emerald-700/25 dark:bg-emerald-500 dark:text-slate-950 dark:border-slate-900 dark:ring-emerald-400/35';
-            arrowColor = 'border-t-emerald-700 dark:border-t-emerald-500';
-          } else if (station.priceTier === 'low') {
-            pinClasses =
-              'bg-emerald-800 text-white border-white/90 dark:bg-emerald-700 dark:text-white dark:border-slate-900/90';
-            arrowColor = 'border-t-emerald-800 dark:border-t-emerald-700';
-          } else if (station.priceTier === 'high') {
-            pinClasses =
-              'bg-white text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-600';
-            arrowColor = 'border-t-white dark:border-t-slate-800';
-          }
-
-          return (
-            <AdvancedMarker
-              key={station.id}
-              position={{ lat: station.lat, lng: station.lng }}
-              zIndex={zIndex}
-              anchorPoint={AdvancedMarkerAnchorPoint.BOTTOM}
-              title={`${station.name} — ${formatPrice(station.selectedPrice)}`}
-              onClick={() => onSelectStation(station)}
-            >
-              <div className="flex flex-col items-center cursor-pointer select-none">
-                <span
-                  className={`font-mono-num inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-semibold leading-tight shadow-sm transition-transform duration-150 ${pinClasses}`}
-                >
-                  {isTop && <span className="text-[10px] font-sans font-bold">#1</span>}
-                  {formatPrice(station.selectedPrice)}
-                </span>
-                <span
-                  className={`h-0 w-0 border-x-[5px] border-t-[5px] border-x-transparent ${arrowColor}`}
-                  aria-hidden="true"
-                />
-              </div>
-            </AdvancedMarker>
-          );
-        })}
-      </GoogleMap>
-
-      {/* "Buscar en esta zona" floating button */}
       {pendingArea && !hasRouteBanner && (
         <div className="pointer-events-none absolute inset-x-0 top-3.5 z-20 flex justify-center px-4">
           <button
@@ -602,7 +842,7 @@ export function FuelMap({
             onClick={() => {
               const target = pendingArea;
               lastSearchZoomRef.current = target.zoom;
-              suppressIdleUntilRef.current = Date.now() + 600;
+              suppressMoveUntilRef.current = Date.now() + 600;
               setPendingArea(null);
               onSearchArea({ lat: target.lat, lng: target.lng, bounds: target.bounds });
             }}
@@ -617,7 +857,6 @@ export function FuelMap({
         </div>
       )}
 
-      {/* Subtle note when zoomed out beyond pin cap */}
       {!pendingArea && !hasRouteBanner && totalInArea > stations.length && stations.length > 0 && (
         <div className="pointer-events-none absolute inset-x-0 top-3 z-10 flex justify-center px-4">
           <p className="rounded-lg border border-slate-200/80 bg-white/90 px-2.5 py-1 text-[11px] text-slate-600 shadow-xs backdrop-blur-sm dark:border-slate-700/80 dark:bg-slate-900/90 dark:text-slate-300">
@@ -628,7 +867,6 @@ export function FuelMap({
         </div>
       )}
 
-      {/* Active route floating summary strip */}
       {hasRouteBanner && routeTarget && (
         <div className="absolute left-3.5 top-3.5 z-20 max-w-xs rounded-xl border border-slate-200 bg-white/95 px-3.5 py-2.5 shadow-md backdrop-blur-sm dark:border-slate-700 dark:bg-slate-900/95">
           <div className="flex items-start justify-between gap-3">
@@ -638,7 +876,7 @@ export function FuelMap({
               </p>
               {routeLoading && (
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Calculando ruta...
+                  {waitingForGpsForRoute ? 'Obteniendo tu ubicación...' : 'Calculando ruta...'}
                 </p>
               )}
               {routeError && (
@@ -663,7 +901,6 @@ export function FuelMap({
         </div>
       )}
 
-      {/* Floating bottom controls: Filters (left) & Current Location GPS (right) */}
       <button
         type="button"
         onClick={onOpenFilters}
@@ -687,14 +924,14 @@ export function FuelMap({
         aria-label={gpsTracking ? 'Centrar en mi ubicación actual' : 'Ir a mi ubicación actual'}
         title={gpsTracking ? 'Centrar en mi ubicación' : 'Mi ubicación actual'}
         className={`absolute bottom-7 right-3.5 z-20 flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 ${
-          gpsTracking && !isPannedAway
+          gpsTracking && hasLiveLocation && !isPannedAway
             ? 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800 dark:border-blue-600 dark:bg-blue-600 dark:hover:bg-blue-500'
-            : gpsTracking
+            : hasLiveLocation
               ? 'border-slate-200 bg-white text-blue-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-blue-400 dark:hover:bg-slate-800'
               : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800'
         } ${hasSelected ? 'hidden sm:flex' : 'flex'}`}
       >
-        {gpsLocating ? (
+        {gpsLocating && !hasLiveLocation ? (
           <Loader2 className="h-5 w-5 animate-spin" />
         ) : (
           <LocateFixed className="h-5 w-5" />

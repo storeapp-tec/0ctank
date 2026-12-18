@@ -30,16 +30,6 @@ export function isInsideMexico(lat: number, lng: number): boolean {
   return lat >= b.minLat && lat <= b.maxLat && lng >= b.minLng && lng <= b.maxLng;
 }
 
-export function isQuotaError(err: unknown): boolean {
-  if (!err) return false;
-  const text = err instanceof Error ? `${err.name} ${err.message}` : String(err);
-  return (
-    text.includes('RESOURCE_EXHAUSTED') ||
-    text.includes('OVER_QUERY_LIMIT') ||
-    text.includes('QuotaExceeded') ||
-    text.includes('429')
-  );
-}
 
 export function formatPrice(value: number): string {
   return `$${value.toFixed(2)}`;
