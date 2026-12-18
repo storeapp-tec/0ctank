@@ -1,0 +1,6 @@
+{
+  "name": "LitroJusto",
+  "description": "Localizador de gasolina en tiempo real con actualización diaria desde APIs oficiales de combustibles y mapa interactivo.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
