@@ -24,33 +24,33 @@ export default defineConfig(() => {
           short_name: '0ctank',
           description:
             'Encuentra la gasolina más barata y cercana en México con precios oficiales de la CRE actualizados cada día.',
-          theme_color: '#1c75e9',
-          background_color: '#1c75e9',
+          theme_color: '#047857',
+          background_color: '#ffffff',
           display: 'standalone',
           start_url: '/',
           scope: '/',
           lang: 'es-MX',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: '/pwa-192x192.png?v=2',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: '/pwa-512x512.png?v=2',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-192x192.png',
+              src: '/pwa-maskable-192x192.png?v=2',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'maskable',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: '/pwa-maskable-512x512.png?v=2',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -59,6 +59,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          ignoreURLParametersMatching: [/^v$/],
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
